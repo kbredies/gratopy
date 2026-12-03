@@ -112,9 +112,12 @@ fan-beam operator:
    :start-after: # [geometries]
    :end-before: # [end-geometries]
 
-Data with a trailing slice dimension is handled as for the operators:
-:func:`~gratopy.reconstruction.landweber` and
-:func:`~gratopy.reconstruction.conjugate_gradients` reconstruct the slices
-independently, while :func:`~gratopy.reconstruction.total_variation` couples
-neighboring slices according to ``slice_thickness`` (``0`` treats them
-independently).
+With a trailing slice dimension:
+
+- :func:`~gratopy.reconstruction.landweber` updates each slice independently.
+- :func:`~gratopy.reconstruction.conjugate_gradients` solves the separable
+  least-squares problem for the whole stack, sharing step lengths and a
+  stopping criterion. Its iterates need not match separate CG runs on each
+  slice.
+- :func:`~gratopy.reconstruction.total_variation` couples neighboring slices
+  according to ``slice_thickness`` (``0`` treats them independently).
