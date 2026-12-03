@@ -154,8 +154,8 @@ class Operator:
 
         The adjoint :attr:`T` refers to the inner products of :attr:`domain`
         and :attr:`codomain`. Solvers treat an operator without any declared
-        spaces as Euclidean, and reject expressions that combine operators
-        with and without declared spaces.
+        spaces as Euclidean. Declare both spaces or neither; expressions
+        combining operators with and without declared spaces are rejected.
         """
         if self._domain is not None:
             return self._domain
@@ -235,12 +235,11 @@ class Operator:
             divided by the larger of the two absolute values.
         """
         X, Y = resolve_spaces(self)
-        assert self.input_shape is not None
         if rng is None:
             rng = np.random.default_rng(0)
         options = {} if queue is None else {"queue": queue}
 
-        x = _random_like(rng, self.input_shape, dtype, queue)
+        x = _random_like(rng, X.shape, dtype, queue)
         ax = self.apply_to(x, **options)
         y = _random_like(rng, ax.shape, dtype, getattr(ax, "queue", None))
         aty = self.T.apply_to(y, **options)
@@ -298,7 +297,8 @@ class Operator:
         dtype:
             Data type of the random starting vector.
         input_shape:
-            Shape of the starting vector. Defaults to :attr:`input_shape`.
+            Shape of the starting vector, optionally including trailing slice
+            dimensions. Defaults to :attr:`input_shape` or the domain shape.
         algorithm:
             ``"poweriteration"`` applies power iteration to ``self.T * self``,
             normalizing in the norm of :attr:`domain` (Euclidean if
@@ -310,7 +310,8 @@ class Operator:
             compositions. Since leaf norms are themselves estimates, the result
             is a heuristic and not a guaranteed upper bound.
         queue:
-            Optional backend-specific execution queue forwarded to applications.
+            Optional OpenCL execution queue, used to create the starting vector
+            on the device and forwarded to applications.
         rng:
             Random-number generator used to construct the starting vector.
         """
@@ -325,6 +326,7 @@ class Operator:
         ):
             raise ValueError("number_iterations must be a positive integer")
         number_iterations = int(number_iterations)
+        domain, _ = _validated_spaces(self)
 
         exact_norm = self._exact_norm()
         if exact_norm is not None:
@@ -345,6 +347,7 @@ class Operator:
             number_iterations=number_iterations,
             dtype=dtype,
             input_shape=input_shape,
+            domain=domain,
             queue=queue,
             rng=rng,
             **kwargs,
@@ -363,33 +366,40 @@ class Operator:
         number_iterations: int,
         dtype: npt.DTypeLike,
         input_shape: tuple[int, ...] | None,
+        domain: Space | None,
         queue: Any | None,
         rng: np.random.Generator | None,
         **kwargs: Any,
     ) -> float:
+        base_shape = domain.shape if domain is not None else self.input_shape
         if input_shape is None:
-            input_shape = self.input_shape
+            input_shape = base_shape
         if input_shape is None:
             raise ValueError(
                 "Cannot estimate the norm without an input shape. Set "
                 "operator.input_shape or pass input_shape explicitly."
+            )
+        input_shape = tuple(input_shape)
+        if base_shape is not None and input_shape[: len(base_shape)] != base_shape:
+            raise ValueError(
+                f"Invalid input shape {input_shape}: expected {base_shape} "
+                "(plus optional trailing slice dimensions)."
             )
 
         adjoint = self.T
         if rng is None:
             rng = np.random.default_rng()
 
-        # .T is self-adjoint with respect to the domain's inner product, so
-        # normalizing in that norm makes every iterate a lower bound of the norm.
-        if input_shape == self.input_shape:
-            space = resolve_spaces(self)[0]
-        else:
-            space = Space(tuple(input_shape))
-        x = np.asarray(rng.standard_normal(input_shape), dtype=dtype)
+        # A.T * A is self-adjoint in the domain's inner product. Keep that
+        # inner product even when the starting vector has extra slice axes.
+        space = domain if domain is not None else Space(input_shape)
+        x = _random_like(rng, input_shape, dtype, queue)
         x_norm = space.norm(x)
         if x_norm == 0:
             return 0.0
-        x = x / x_norm
+        # Cast reciprocals to the array dtype: a Python float can make
+        # pyopencl build a kernel with a double argument on fp32-only devices.
+        x = x * x.dtype.type(1.0 / x_norm)
 
         estimate = 0.0
         for _ in range(number_iterations):
@@ -410,9 +420,6 @@ class Operator:
             # Since x is normalized, ||(A.T * A)x|| converges to the dominant
             # eigenvalue of A.T * A. Its square root is the operator norm.
             estimate = float(np.sqrt(z_norm))
-            # Cast the host scalar to the array dtype: pyopencl would otherwise
-            # build a kernel with a double argument, which fails on devices
-            # without cl_khr_fp64.
             x = z * z.dtype.type(1.0 / z_norm)
 
         return estimate
@@ -864,22 +871,20 @@ def _leaf_operators(operator: Operator) -> list[Operator]:
     return [operator]
 
 
-def resolve_spaces(operator: Operator) -> tuple[Space, Space]:
-    """Return the domain and codomain in which ``operator.T`` is the adjoint.
-
-    Operators without any declared spaces are Euclidean. Expressions that
-    combine operators with and without declared spaces are rejected, as the
-    inner products their adjoint refers to are then ambiguous.
-
-    :raises ValueError: If the declarations of the leaf operators are mixed,
-        or if the operator has no input or output shape.
-    """
+def _validated_spaces(operator: Operator) -> tuple[Space | None, Space | None]:
+    """Check declarations and the current spaces of all expression nodes."""
     leaves = _leaf_operators(operator)
-    # Partition by identity: Operator.__eq__ is structural, so distinct leaves
-    # (e.g. two instances of one custom class) may compare equal.
-    is_declared = [
-        leaf.domain is not None and leaf.codomain is not None for leaf in leaves
-    ]
+    is_declared = []
+    for leaf in leaves:
+        has_domain = leaf.domain is not None
+        has_codomain = leaf.codomain is not None
+        if has_domain != has_codomain:
+            raise ValueError(
+                f"Cannot determine the inner products of {operator!r}: {leaf!r} "
+                "must declare both its domain and codomain, or neither."
+            )
+        is_declared.append(has_domain)
+    # Keep one flag per leaf: distinct leaves may compare structurally equal.
     if not all(is_declared) and any(is_declared):
         undeclared = [leaf for leaf, ok in zip(leaves, is_declared) if not ok]
         names = ", ".join(sorted({repr(leaf) for leaf in undeclared}))
@@ -892,7 +897,54 @@ def resolve_spaces(operator: Operator) -> tuple[Space, Space]:
             "Operator(..., domain=R.domain, codomain=R.domain)."
         )
 
-    domain, codomain = operator.domain, operator.codomain
+    return _expression_spaces(operator)
+
+
+def _expression_spaces(operator: Operator) -> tuple[Space | None, Space | None]:
+    """Derive endpoints and recheck joins, since leaf spaces can be reassigned."""
+    if isinstance(operator, AdjointOperator):
+        domain, codomain = _expression_spaces(operator.operand)
+        return codomain, domain
+    if isinstance(operator, ScaledOperator):
+        return _expression_spaces(operator.operand)
+    if isinstance(operator, SumOperator):
+        spaces = [_expression_spaces(op) for op in operator.operands]
+        domain = _common_space([X for X, _ in spaces], "Domain in sum")
+        codomain = _common_space([Y for _, Y in spaces], "Codomain in sum")
+        # After the declaration check, a spaceless term in a weighted sum
+        # can only come from the shape-agnostic identity/zero operators.
+        if domain != codomain and (None, None) in spaces:
+            raise ValueError(
+                "An identity summand requires the same domain and codomain "
+                f"in {operator!r}."
+            )
+        return domain, codomain
+    if isinstance(operator, CompositionOperator):
+        # A shape-agnostic identity (e.g. 2 * IDENTITY) between typed
+        # operands passes the space through, it cannot change the weights.
+        typed = []
+        for op in operator.operands:
+            domain, codomain = _expression_spaces(op)
+            if domain is not None or codomain is not None:
+                typed.append((op, domain, codomain))
+        for (left, X, _), (right, _, Y) in zip(typed, typed[1:]):
+            _common_space([X, Y], f"Space mismatch in composition of {left} and {right}")
+        if typed:
+            return typed[-1][1], typed[0][2]
+        return None, None
+    return operator.domain, operator.codomain
+
+
+def resolve_spaces(operator: Operator) -> tuple[Space, Space]:
+    """Return the domain and codomain in which ``operator.T`` is the adjoint.
+
+    Operators without any declared spaces are Euclidean. Partial or mixed
+    declarations and incompatible expression spaces are rejected.
+
+    :raises ValueError: If declarations are inconsistent, or either space is
+        unspecified and its shape is unknown.
+    """
+    domain, codomain = _validated_spaces(operator)
     if domain is not None and codomain is not None:
         return domain, codomain
     if operator.input_shape is None or operator.output_shape is None:

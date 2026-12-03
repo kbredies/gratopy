@@ -341,12 +341,25 @@ class DeviceIdentity(Operator):
     """A custom operator for device arrays, with spaces only if declared."""
 
     def apply_to(self, argument, output=None, **kwargs):
+        if not isinstance(argument, clarray.Array):
+            raise TypeError("DeviceIdentity requires a device array")
         if output is None:
             return argument.copy()
         output[...] = argument
         return output
 
     apply_adjoint_to = apply_to
+
+
+def test_default_norm_estimate_for_device_only_operators(queue):
+    A = DeviceIdentity(input_shape=(2, 2), output_shape=(2, 2))
+    host = np.ones((2, 2), np.float32)
+    data = clarray.to_device(queue, host)
+
+    np.testing.assert_allclose(landweber(A, data, 2).get(), host, atol=1e-6)
+    np.testing.assert_allclose(
+        total_variation(A, data, mu=1.0, number_iterations=800).get(), host, atol=1e-5
+    )
 
 
 def test_mixed_space_declarations_are_rejected(radon_problem):
@@ -362,6 +375,8 @@ def test_mixed_space_declarations_are_rejected(radon_problem):
         total_variation(R * S, sinogram, 1.0, 5, operator_norm=1.0)
     with pytest.raises(ValueError, match=message):
         (R * S).norm_estimate(number_iterations=1)
+    with pytest.raises(ValueError, match=message):
+        (R * S).norm_estimate(number_iterations=1, input_shape=R.input_shape + (2,))
 
 
 def test_declared_custom_operators_compose_with_projections(radon_problem):

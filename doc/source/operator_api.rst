@@ -354,11 +354,13 @@ operator acting on images, for instance, maps the image space to itself:
     )
     x = conjugate_gradients(R * S, sino, 50)
 
-Solvers treat operators without any declared spaces (e.g., plain matrix
-operators) as Euclidean. Expressions that combine operators with and without
-declared spaces are rejected with a :class:`ValueError` naming the operator to
-fix, as their adjoint would otherwise silently refer to the wrong inner
-product.
+Solvers, norm estimates, and the adjoint diagnostic treat operators without
+any declared spaces (e.g., plain matrix operators) as Euclidean. Custom
+operators must declare both spaces or neither. Expressions that combine
+custom operators with and without declared spaces are rejected with a
+:class:`ValueError` naming the operator to fix. These operations also recheck
+expression compatibility in case a custom operator's spaces have been
+reassigned since the expression was constructed.
 
 To test a custom operator, :meth:`~gratopy.operator.base.Operator.check_adjoint`
 compares :math:`\langle Ax, y\rangle` with :math:`\langle x, A^* y\rangle` in

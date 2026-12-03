@@ -9,6 +9,7 @@ import pytest
 
 from gratopy.operator.base import resolve_spaces
 from gratopy.operator import (
+    IDENTITY,
     Fanbeam,
     Operator,
     Radon,
@@ -286,3 +287,82 @@ def test_mixed_declarations_are_detected_for_structurally_equal_leaves():
     assert declared == undeclared
     with pytest.raises(ValueError, match="does not declare its domain and codomain"):
         resolve_spaces(declared + undeclared)
+
+
+@pytest.mark.parametrize("combine", [lambda a, b: a + b, lambda a, b: a * b])
+def test_partial_declarations_are_rejected(combine):
+    partial = Operator(name="A", input_shape=(2,), output_shape=(2,))
+    undeclared = Operator(name="B", input_shape=(2,), output_shape=(2,))
+    partial.domain = Space((2,), 2.0)
+
+    for operator in (partial, combine(partial, undeclared)):
+        with pytest.raises(ValueError, match="A.*must declare both"):
+            resolve_spaces(operator)
+
+
+@pytest.mark.parametrize("algorithm", ["poweriteration", "naive"])
+def test_norm_estimate_revalidates_nested_composition_spaces(algorithm):
+    X = Space((2,))
+    A = Operator(name="A", input_shape=(2,), output_shape=(2,), domain=X, codomain=X)
+    B = Operator(name="B", input_shape=(2,), output_shape=(2,), domain=X, codomain=X)
+    expression = 2 * (A * B).T
+    assert resolve_spaces(expression) == (X, X)
+
+    B.codomain = Space((2,), 2.0)
+    with pytest.raises(ValueError, match="Space mismatch in composition"):
+        resolve_spaces(expression)
+    with pytest.raises(ValueError, match="Space mismatch in composition"):
+        expression.norm_estimate(algorithm=algorithm)
+
+
+def test_identity_summand_requires_the_same_space_on_both_sides():
+    X = Space((2,))
+    A = Operator(name="A", input_shape=(2,), output_shape=(2,), domain=X, codomain=X)
+    expression = A + 2 * IDENTITY
+    assert resolve_spaces(expression) == (X, X)
+    A.codomain = Space((2,), 2.0)
+    with pytest.raises(ValueError, match="identity.*same domain and codomain"):
+        resolve_spaces(expression)
+
+
+def test_identity_between_weighted_operands_cannot_hide_a_mismatch():
+    X = Space((2,))
+    Y = Space((2,), 2.0)
+    A = Operator(name="A", input_shape=(2,), output_shape=(2,), domain=X, codomain=X)
+    B = Operator(name="B", input_shape=(2,), output_shape=(2,), domain=Y, codomain=Y)
+    with pytest.raises(ValueError, match="Space mismatch in composition"):
+        resolve_spaces(A * (2 * IDENTITY) * B)
+    assert resolve_spaces(A * (2 * IDENTITY) * A) == (X, X)
+
+
+def test_power_iteration_preserves_domain_weights_for_stacks():
+    class WeightedRow(Operator):
+        def apply_to(self, argument, output=None, **kwargs):
+            return np.array([[1.0, 1.0]]) @ argument
+
+        def apply_adjoint_to(self, argument, output=None, **kwargs):
+            return np.array([[10000.0], [1.0]]) @ argument
+
+    A = WeightedRow(domain=Space((2,), [0.0001, 1]), codomain=Space((1,)))
+    exact = np.sqrt(10001)
+    options = {"input_shape": (2, 1), "dtype": np.float64}
+    estimate = A.norm_estimate(
+        number_iterations=1, rng=np.random.default_rng(1), **options
+    )
+    assert 0 < estimate <= exact * (1 + 1e-12)
+    assert A.norm_estimate(
+        number_iterations=5, rng=np.random.default_rng(1), **options
+    ) == pytest.approx(exact)
+    assert A.norm_estimate(dtype=np.float64) == pytest.approx(exact)
+    with pytest.raises(ValueError, match="input shape.*expected"):
+        A.norm_estimate(input_shape=(3, 1))
+
+
+def test_power_iteration_accepts_explicit_input_shape_without_declared_spaces():
+    class ShapelessIdentity(Operator):
+        def apply_to(self, argument, output=None, **kwargs):
+            return argument.copy()
+
+        apply_adjoint_to = apply_to
+
+    assert ShapelessIdentity().norm_estimate(input_shape=(2,)) == pytest.approx(1.0)
