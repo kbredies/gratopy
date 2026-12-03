@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import hypot, isfinite, sqrt
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +35,8 @@ _KERNEL_SPEC = OpenCLKernelSpec.from_path(
     base_name="total_variation",
 )
 
-# Squared norm bound of the 3D gradient (12) plus the normalized operator (1).
-_STACKED_NORM_SQ = 13
+# Retain the legacy step sizes for 2D and for stacks with spacing >= 1.
+_LEGACY_STACKED_NORM = sqrt(13)
 
 
 def total_variation(
@@ -76,11 +78,13 @@ def total_variation(
     :param number_iterations: Number of iterations.
     :param slice_thickness: For slice stacks, the ratio of slice spacing to
         pixel size used to couple the slices; 0 reconstructs slices
-        independently. Ignored for two-dimensional data.
+        independently. Must be finite and non-negative; has no effect on
+        two-dimensional data.
     :param stepsize_weighting: Ratio of the dual and primal step sizes
         :math:`\\sigma` and :math:`\\tau` (with :math:`\\sigma\\tau` fixed).
-    :param operator_norm: The norm :math:`\\|A\\|`; estimated once if
-        :obj:`None`.
+    :param operator_norm: The norm :math:`\\|A\\|` or an upper bound for
+        it. If :obj:`None`, use a power-iteration estimate, which is not a
+        certified upper bound.
     :param queue: OpenCL queue; inferred from ``data`` if omitted.
     :param callback: Called as ``callback(iteration, u)`` after every
         iteration; returning :obj:`True` stops the iteration. ``u`` is owned by
@@ -91,8 +95,6 @@ def total_variation(
     number_iterations = check_iterations(number_iterations)
     mu = check_positive(mu, "mu")
     stepsize_weighting = check_positive(stepsize_weighting, "stepsize_weighting")
-    if slice_thickness < 0:
-        raise ValueError("slice_thickness must be non-negative")
     if operator.input_shape is None or len(operator.input_shape) != 2:
         raise ValueError(
             "total_variation requires an operator with a two-dimensional "
@@ -100,17 +102,15 @@ def total_variation(
         )
 
     data = prepare_data(operator, data, queue=queue)
-    resolve_spaces(operator)  # reject expressions with ambiguous adjoints
     if not isinstance(data, clarray.Array):
         raise ValueError(
             "total_variation runs on the OpenCL device; pass device data or "
             "NumPy data together with queue=."
         )
     image_shape = solution_shape(operator, data)
-    if len(image_shape) == 2:
-        slice_thickness = 0.0
-    elif len(image_shape) > 3:
+    if len(image_shape) > 3:
         raise ValueError("total_variation supports at most one slice dimension")
+    slice_thickness = _kernel_slice_thickness(slice_thickness, len(image_shape) == 3)
 
     delta_x = _pixel_size(operator)
     norm = resolve_operator_norm(operator, operator_norm, data)
@@ -128,8 +128,13 @@ def total_variation(
     projected = zeros(data.shape, like=data)
     backprojected = zeros(image_shape, like=data)
 
-    sigma = stepsize_weighting / np.sqrt(_STACKED_NORM_SQ)
-    tau = 1.0 / np.sqrt(_STACKED_NORM_SQ) / stepsize_weighting
+    # In-plane differences contribute at most 8 to the squared norm; the
+    # normalized forward operator adds 1 and slice differences add 4 / h**2.
+    stacked_norm = _LEGACY_STACKED_NORM
+    if 0 < slice_thickness < 1:
+        stacked_norm = hypot(3.0, 2.0 / slice_thickness)
+    sigma = stepsize_weighting / stacked_norm
+    tau = 1.0 / stacked_norm / stepsize_weighting
     # The algorithm works with A / ||A|| and the gradient in pixel units;
     # rescale mu accordingly and precompute the resolvent factor.
     mu_scaled = mu * norm**2 * delta_x
@@ -155,6 +160,18 @@ def total_variation(
         if notify(callback, iteration, u):
             break
     return u
+
+
+def _kernel_slice_thickness(thickness: float, stacked: bool) -> float:
+    if not isinstance(thickness, Real) or not isfinite(thickness) or thickness < 0:
+        raise ValueError("slice_thickness must be finite and non-negative")
+    if not stacked or thickness == 0:
+        return 0.0
+    # Match the spacing actually used in the kernel; OpenCL can flush subnormals.
+    limits = np.finfo(np.float32)
+    if not float(limits.tiny) <= thickness <= float(limits.max):
+        raise ValueError("positive slice_thickness must fit in normal float32 range")
+    return float(np.float32(thickness))
 
 
 def _pixel_size(operator: Operator) -> float:

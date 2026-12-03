@@ -362,6 +362,32 @@ def test_default_norm_estimate_for_device_only_operators(queue):
     )
 
 
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_total_variation_converges_for_thin_slices(queue, order):
+    A = DeviceIdentity(input_shape=(2, 2), output_shape=(2, 2))
+    # With constant slices 0 and 1, the unique minimizer is constant 1/2:
+    # each pixel pair minimizes ((a - 0)^2 + (b - 1)^2) / 2 + |b - a| / h.
+    host = np.zeros((2, 2, 2), np.float32, order=order)
+    host[:, :, 1] = 1
+    data = clarray.to_device(queue, host)
+    result = total_variation(
+        A, data, mu=1.0, number_iterations=2500, slice_thickness=0.1, operator_norm=1.0
+    )
+    np.testing.assert_allclose(result.get(), 0.5, atol=1e-4)
+
+
+@pytest.mark.parametrize("slice_thickness", [-1.0, np.nan, np.inf])
+def test_total_variation_rejects_invalid_slice_thickness(queue, slice_thickness):
+    A = DeviceIdentity(input_shape=(2, 2), output_shape=(2, 2))
+    data = clarray.zeros(queue, (2, 2, 2), np.float32)
+    with pytest.raises(
+        ValueError, match="slice_thickness must be finite and non-negative"
+    ):
+        total_variation(
+            A, data, mu=1.0, slice_thickness=slice_thickness, operator_norm=1.0
+        )
+
+
 def test_mixed_space_declarations_are_rejected(radon_problem):
     R, sinogram = radon_problem
     S = DeviceIdentity(name="S", input_shape=R.input_shape, output_shape=R.input_shape)
