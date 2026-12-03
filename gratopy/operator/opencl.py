@@ -493,7 +493,6 @@ class _OpenCLOperator(Operator):
         output: Any | None = None,
         queue: cl.CommandQueue | None = None,
         return_event: bool = False,
-        **kwargs: Any,
     ) -> clarray.Array | tuple[clarray.Array, list[cl.Event]]:
         """Apply the forward OpenCL kernel."""
         return self._apply_opencl(
@@ -510,7 +509,6 @@ class _OpenCLOperator(Operator):
         output: Any | None = None,
         queue: cl.CommandQueue | None = None,
         return_event: bool = False,
-        **kwargs: Any,
     ) -> clarray.Array | tuple[clarray.Array, list[cl.Event]]:
         """Apply the adjoint OpenCL kernel."""
         return self._apply_opencl(

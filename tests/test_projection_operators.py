@@ -362,3 +362,23 @@ def test_projection_operator_without_formulas_rejects_placeholders():
 
     with pytest.raises(NotImplementedError, match="UnsupportedProjection"):
         operator._resolve_extent_placeholders()
+
+
+@pytest.mark.parametrize(
+    "make_operator",
+    [
+        lambda: make_parallel_operator(Radon),
+        lambda: make_fanbeam_operator(Fanbeam),
+        lambda: make_parallel_operator(Radon).T,
+        lambda: 2 * make_parallel_operator(Radon),
+        lambda: make_parallel_operator(Radon).T * make_parallel_operator(Radon),
+    ],
+    ids=["radon", "fanbeam", "adjoint", "scaled", "composition"],
+)
+def test_unknown_keyword_arguments_are_rejected(make_operator, queue):
+    operator = make_operator()
+    argument = np.zeros(operator.input_shape, dtype=np.float32)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'wait_for'"):
+        operator.apply_to(argument, queue=queue, wait_for=[])
+    with pytest.raises(TypeError, match="unexpected keyword argument 'quue'"):
+        operator.apply_to(argument, quue=queue)
