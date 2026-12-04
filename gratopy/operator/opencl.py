@@ -13,6 +13,7 @@ pulling OpenCL-specific concerns into :class:`gratopy.operator.base.Operator`.
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,7 +148,23 @@ class OpenCLKernelSpec:
         return tuple(Path(path).read_text() for path in self.paths)
 
     def source_snapshot(self) -> tuple[tuple[str, ...], str]:
-        """Read the configured sources and return them with their signature."""
+        """Return the configured sources together with their signature.
+
+        Sources are only re-read and re-hashed when a file's modification
+        time or size has changed, so edited kernel files are still picked up
+        on the next application.
+        """
+        stamps = tuple(_file_stamp(path) for path in self.paths)
+        cached = _SOURCE_SNAPSHOTS.get(self)
+        if cached is not None and cached[0] == stamps:
+            return cached[1], cached[2]
+        sources, signature = self._read_snapshot()
+        # Only cache if no file changed while it was read.
+        if stamps == tuple(_file_stamp(path) for path in self.paths):
+            _SOURCE_SNAPSHOTS[self] = (stamps, sources, signature)
+        return sources, signature
+
+    def _read_snapshot(self) -> tuple[tuple[str, ...], str]:
         sources = self.read_sources()
         digest = hashlib.sha256()
         for option in self.build_options:
@@ -164,6 +181,18 @@ class OpenCLKernelSpec:
     def signature(self) -> str:
         """Return a content-based signature used for program cacheing."""
         return self.source_snapshot()[1]
+
+
+def _file_stamp(path: str) -> tuple[int, int]:
+    stat = os.stat(path)
+    return stat.st_mtime_ns, stat.st_size
+
+
+# Per kernel spec: file stamps, sources and signature of the last read.
+# Assigning a dict item is atomic, so concurrent readers at worst read twice.
+_SOURCE_SNAPSHOTS: dict[
+    OpenCLKernelSpec, tuple[tuple[tuple[int, int], ...], tuple[str, ...], str]
+] = {}
 
 
 class _OpenCLOperator(Operator):
