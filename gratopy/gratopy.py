@@ -37,6 +37,7 @@ import pyopencl.tools as cltools
 import scipy
 import scipy.sparse
 
+from gratopy._device import require_device_dtype
 from gratopy.utilities import GeometryType
 from gratopy._version import __version__
 
@@ -1705,6 +1706,7 @@ class ProjectionSettings:
         with given dtype to the gpu (so they are ready to be used by the
         projection operators), in case they were not yet uploaded.
         """
+        require_device_dtype(self.queue, dtype)
         if dtype not in self.buf_upload:
             upload_bufs(self, dtype)
             self.buf_upload[dtype] = 1

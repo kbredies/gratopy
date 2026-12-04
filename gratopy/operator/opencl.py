@@ -30,6 +30,7 @@ from gratopy.operator._program_cache import (
     _ProgramLeaseKey,
     acquire_leased,
 )
+from gratopy._device import require_device_dtype
 from gratopy.operator.base import Operator
 
 
@@ -488,6 +489,7 @@ class _OpenCLOperator(Operator):
         """Execute one direction through the shared OpenCL pipeline."""
         queue = self._infer_queue(argument=argument, output=output, queue=queue)
         argument = self._coerce_argument(argument, queue)
+        require_device_dtype(queue, argument.dtype)
         self._validate_argument(argument, adjoint=adjoint)
 
         if output is None:

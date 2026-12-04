@@ -10,6 +10,7 @@ from weakref import ReferenceType, ref
 import numpy as np
 import numpy.typing as npt
 
+from gratopy._device import require_device_dtype
 from gratopy.operator.space import Space
 from gratopy.utilities import Numeric
 
@@ -83,6 +84,8 @@ def _random_like(
     queue: Any | None,
 ) -> Any:
     """Return a random NumPy array, or a pyopencl array if a queue is given."""
+    if queue is not None:
+        require_device_dtype(queue, dtype)
     array = rng.standard_normal(shape).astype(dtype)
     if queue is None:
         return array

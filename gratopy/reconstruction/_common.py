@@ -10,6 +10,7 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as clarray
 
+from gratopy._device import require_device_dtype
 from gratopy.operator.base import Operator, _leaf_operators
 from gratopy.reconstruction._vector import order_of, zeros
 
@@ -38,6 +39,8 @@ def prepare_data(
     data = _coerce_data(data, _infer_queue(queue, data, x0))
     if data.dtype not in _FLOAT_DTYPES:
         raise TypeError(f"data must be float32 or float64, got {data.dtype}")
+    if isinstance(data, clarray.Array):
+        require_device_dtype(data.queue, data.dtype)
 
     output_shape = tuple(operator.output_shape)
     if tuple(data.shape[: len(output_shape)]) != output_shape:
