@@ -387,6 +387,7 @@ def radon_struct(
     image_width: float = 2.0,
     midpoint_shift: tuple[float, float] = (0.0, 0.0),
     detector_shift: float = 0.0,
+    reverse_detector: bool = False,
 ):
     """
     Creates the structure storing geometry information required for
@@ -440,6 +441,10 @@ def radon_struct(
         [- **detector_width**/2, **detector_width**/2].
     :type detector_shift: :class:`float`, default 0.0
 
+    :param reverse_detector: When :obj:`True`, the detector direction
+        is flipped, as for the fanbeam geometry. The detector shift is
+        then measured along the flipped direction.
+    :type reverse_detector: :class:`bool`, default :obj:`False`
 
     :return: Struct dictionary with the following variables as entries,
         where the keys are strings of the same names\\:
@@ -520,9 +525,19 @@ def radon_struct(
     )
     midpoint_detectors = (nd - 1.0) / 2.0
 
-    # Vector in projection-direction (from source toward detector)
-    X = np.cos(angles - np.pi * 0.5) / relative_detector_pixel_width
-    Y = np.sin(angles - np.pi * 0.5) / relative_detector_pixel_width
+    # Detector direction (perpendicular to the projection direction), scaled
+    # to detector pixels per image pixel; reversed detectors flip it.
+    detector_orientation = -1.0 if reverse_detector else 1.0
+    X = (
+        detector_orientation
+        * np.cos(angles - np.pi * 0.5)
+        / relative_detector_pixel_width
+    )
+    Y = (
+        detector_orientation
+        * np.sin(angles - np.pi * 0.5)
+        / relative_detector_pixel_width
+    )
 
     Xinv = np.zeros(X.size)
     Xinv = 1.0 / X

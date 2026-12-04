@@ -278,6 +278,16 @@ class _ProjectionOperator(_OpenCLOperator):
             "ExtentPlaceholder for the detectors; provide a numeric extent."
         )
 
+    def _unreversed_detector_center(self) -> float:
+        """Detector center along the unreversed detector axis.
+
+        The extent formulas assume the unreversed orientation, while
+        ``Detectors.center`` is measured along the (possibly reversed)
+        detector axis.
+        """
+        center = float(self.detectors.center)
+        return -center if self.detectors.reversed else center
+
     def _resolved_image_extent(
         self,
         placeholder: ExtentPlaceholder,
@@ -285,7 +295,7 @@ class _ProjectionOperator(_OpenCLOperator):
     ) -> float:
         """Compute a numeric image extent from a fixed detector extent."""
         Mx, My = self.image_domain.center
-        Md = self.detectors.center
+        Md = self._unreversed_detector_center()
         Nx, Ny = self.image_domain.size
         c = Nx / Ny
         M = (Md, Mx, My)
@@ -321,7 +331,7 @@ class _ProjectionOperator(_OpenCLOperator):
     ) -> float:
         """Compute a numeric detector extent from a fixed image extent."""
         Mx, My = self.image_domain.center
-        Md = self.detectors.center
+        Md = self._unreversed_detector_center()
         Nx, Ny = self.image_domain.size
         Dx = image_extent * Nx / max(Nx, Ny)
         Dy = image_extent * Ny / max(Nx, Ny)
@@ -607,8 +617,8 @@ class Radon(_ProjectionOperator):
             abs(self.detectors.center) + float(self.detectors.extent) / 2,  # type: ignore[arg-type]
         )
         beam_direction = np.stack([np.cos(angles), np.sin(angles)], axis=1)
-        # radon_struct has no detector reversal, so neither has the geometry.
-        detector_axis = np.stack([np.sin(angles), -np.cos(angles)], axis=1)
+        orientation = -1.0 if self.detectors.reversed else 1.0
+        detector_axis = orientation * np.stack([np.sin(angles), -np.cos(angles)], axis=1)
         return {
             "detector_origin": 1.1 * scene_radius * beam_direction,
             "detector_axis": detector_axis,
@@ -629,6 +639,7 @@ class Radon(_ProjectionOperator):
             image_width=float(self.image_domain.extent),  # type: ignore[arg-type]
             midpoint_shift=self.image_domain.center,
             detector_shift=self.detectors.center,
+            reverse_detector=self.detectors.reversed,
         )
 
 
