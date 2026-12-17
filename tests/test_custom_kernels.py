@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import weakref
 from threading import Thread
 
@@ -165,3 +166,52 @@ def test_custom_kernel_spec_cache_isolation_by_source_signature():
     np.testing.assert_allclose(result1_before, expected1)
     np.testing.assert_allclose(result2, expected2)
     np.testing.assert_allclose(result1_after, expected1)
+
+
+def test_kernel_sources_are_reread_only_when_files_change(tmp_path, monkeypatch):
+    source = tmp_path / "affine.cl"
+    source.write_text(TEST_AFFINE_KERNEL.read_text())
+    spec = OpenCLKernelSpec.from_path(source, base_name="affine")
+
+    reads = []
+    original = OpenCLKernelSpec.read_sources
+
+    def counting_read_sources(self):
+        reads.append(self)
+        return original(self)
+
+    monkeypatch.setattr(OpenCLKernelSpec, "read_sources", counting_read_sources)
+
+    sources, signature = spec.source_snapshot()
+    assert spec.source_snapshot() == (sources, signature)
+    assert len(reads) == 1
+
+    # An edited file with a new modification time is read again.
+    source.write_text(TEST_AFFINE_ALT_KERNEL.read_text())
+    stat = source.stat()
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    new_sources, new_signature = spec.source_snapshot()
+    assert len(reads) == 2
+    assert new_signature != signature
+    assert new_sources == (TEST_AFFINE_ALT_KERNEL.read_text(),)
+
+
+def test_edited_kernel_file_is_used_on_next_application(tmp_path):
+    ctx = cl.create_some_context(interactive=False)
+    queue = cl.CommandQueue(ctx)
+    source = tmp_path / "affine.cl"
+    source.write_text(TEST_AFFINE_KERNEL.read_text())
+    operator = AffineOperator(
+        shape=(4, 5), kernel_spec=OpenCLKernelSpec.from_path(source, "affine")
+    )
+    host_input = np.arange(20, dtype=np.float32).reshape(4, 5)
+    np.testing.assert_allclose(
+        operator.apply_to(host_input, queue=queue).get(), 2 * host_input + 1
+    )
+
+    source.write_text(TEST_AFFINE_ALT_KERNEL.read_text())
+    stat = source.stat()
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    np.testing.assert_allclose(
+        operator.apply_to(host_input, queue=queue).get(), 5 * host_input - 3
+    )

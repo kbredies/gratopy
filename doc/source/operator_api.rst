@@ -318,6 +318,96 @@ leaf norms are currently obtained from finite power iterations and are not
 themselves certified upper bounds. The resulting combined value is therefore a
 heuristic unless certified bounds are available for every leaf.
 
+Function spaces
+---------------
+
+Every operator has a :attr:`~gratopy.operator.base.Operator.domain` and a
+:attr:`~gratopy.operator.base.Operator.codomain`, given as immutable
+:class:`gratopy.operator.space.Space` objects or ``None`` if not declared. A
+space carries the weighted inner product with respect to which :attr:`T` is
+the adjoint. For projection operators, the spaces follow from the geometry and
+cannot be assigned: images are weighted by the pixel area :math:`\delta_x^2`,
+sinograms by the detector pixel width :math:`\delta_s` times the angle
+weights.
+
+.. code-block:: python
+
+    residual = R.codomain.norm(R * x - sino)       # physically weighted norm
+    pairing = R.domain.inner(x, R.T * sino)        # equals R.codomain.inner(R * x, sino)
+
+Spaces propagate through operator algebra: the adjoint swaps domain and
+codomain, compositions take the domain of their last and the codomain of their
+first operand, and combining operators with different declared spaces raises a
+:class:`ValueError`.
+
+Custom operators that are combined with projection operators should declare
+their spaces, typically by reusing those of the projection operator. An
+operator acting on images, for instance, maps the image space to itself:
+
+.. code-block:: python
+
+    S = MyImageOperator(
+        input_shape=R.input_shape,
+        output_shape=R.input_shape,
+        domain=R.domain,
+        codomain=R.domain,
+    )
+    x = conjugate_gradients(R * S, sino, 50)
+
+Solvers, norm estimates, and the adjoint diagnostic treat operators without
+any declared spaces (e.g., plain matrix operators) as Euclidean. Custom
+operators must declare both spaces or neither. Expressions that combine
+custom operators with and without declared spaces are rejected with a
+:class:`ValueError` naming the operator to fix. These operations also recheck
+expression compatibility in case a custom operator's spaces have been
+reassigned since the expression was constructed.
+
+To test a custom operator, :meth:`~gratopy.operator.base.Operator.check_adjoint`
+compares :math:`\langle Ax, y\rangle` with :math:`\langle x, A^* y\rangle` in
+these spaces for random ``x`` and ``y``. Correct adjoints give mismatches at the
+level of rounding errors, while a missing weighting gives a mismatch of order 1:
+
+.. code-block:: python
+
+    (R * S).check_adjoint(queue=queue)    # e.g. 1e-05
+
+Reconstruction
+--------------
+
+:mod:`gratopy.reconstruction` provides the reconstruction algorithms
+:func:`~gratopy.reconstruction.landweber`,
+:func:`~gratopy.reconstruction.conjugate_gradients`, and
+:func:`~gratopy.reconstruction.total_variation`. They take the operator first
+and work with any operator, including expressions and custom operators:
+
+.. code-block:: python
+
+    from gratopy.reconstruction import landweber, conjugate_gradients, total_variation
+
+    x_lw = landweber(R, sino, 200)
+    x_cg = conjugate_gradients(R, sino, 50, epsilon=1e-4)
+    x_tv = total_variation(R, sino, mu=20.0, number_iterations=2000)
+
+Inputs follow the operator conventions: the queue is taken from ``queue=``,
+the data, or ``x0``; dtype and memory order follow the data; trailing
+dimensions are treated as a stack of slices. The algorithms never print
+progress. Instead, ``callback(iteration, x)`` is called after every iteration
+and stops the iteration by returning ``True``:
+
+.. code-block:: python
+
+    def monitor(iteration, x):
+        if iteration % 10 == 0:               # each check synchronizes with the host
+            return R.codomain.norm(R * x - sino) < 1e-3 * R.codomain.norm(sino)
+
+    norm = R.norm_estimate(queue=queue)       # estimate once, reuse across calls
+    x = landweber(R, sino, 1000, operator_norm=norm, callback=monitor)
+    x = landweber(R, sino, 100, operator_norm=norm, x0=x)   # continue
+
+As in :func:`gratopy.total_variation`, the total-variation reconstruction is
+constrained to be nonnegative. See :doc:`reconstruction_examples` for worked
+examples.
+
 Class structure
 ---------------
 

@@ -362,3 +362,81 @@ def test_projection_operator_without_formulas_rejects_placeholders():
 
     with pytest.raises(NotImplementedError, match="UnsupportedProjection"):
         operator._resolve_extent_placeholders()
+
+
+@pytest.mark.parametrize(
+    "make_operator",
+    [
+        lambda: make_parallel_operator(Radon),
+        lambda: make_fanbeam_operator(Fanbeam),
+        lambda: make_parallel_operator(Radon).T,
+        lambda: 2 * make_parallel_operator(Radon),
+        lambda: make_parallel_operator(Radon).T * make_parallel_operator(Radon),
+    ],
+    ids=["radon", "fanbeam", "adjoint", "scaled", "composition"],
+)
+def test_unknown_keyword_arguments_are_rejected(make_operator, queue):
+    operator = make_operator()
+    argument = np.zeros(operator.input_shape, dtype=np.float32)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'wait_for'"):
+        operator.apply_to(argument, queue=queue, wait_for=[])
+    with pytest.raises(TypeError, match="unexpected keyword argument 'quue'"):
+        operator.apply_to(argument, quue=queue)
+
+
+@pytest.mark.parametrize("operator_class", PARALLEL_OPERATORS)
+@pytest.mark.parametrize("negative_number", [False, True], ids=["flag", "negative"])
+def test_reversed_parallel_detector_flips_detector_axis(
+    operator_class, negative_number, queue
+):
+    """A reversed detector with center c is the unreversed one with center -c,
+    read in the opposite pixel order."""
+    rng = np.random.default_rng(4)
+    image_domain = ImageDomain(size=(24, 20), extent=2.0, center=(0.05, -0.03))
+    angles = Angles.uniform(17, half_circle=True)
+    if negative_number:
+        reversed_detectors = Detectors(number=-29, extent=3.0, center=0.1)
+    else:
+        reversed_detectors = Detectors(number=29, extent=3.0, center=0.1, reversed=True)
+    reversed_op = operator_class(image_domain, angles, reversed_detectors)
+    mirrored = operator_class(
+        image_domain, angles, Detectors(number=29, extent=3.0, center=-0.1)
+    )
+
+    image = clarray.to_device(queue, rng.random((24, 20), dtype=np.float32))
+    sinogram = rng.random((29, 17), dtype=np.float32)
+    np.testing.assert_allclose(
+        (reversed_op * image).get(), (mirrored * image).get()[::-1], atol=1e-5
+    )
+    np.testing.assert_allclose(
+        (reversed_op.T * clarray.to_device(queue, sinogram)).get(),
+        (mirrored.T * clarray.to_device(queue, sinogram[::-1].copy())).get(),
+        atol=1e-5,
+    )
+
+
+@pytest.mark.parametrize("placeholder", list(ExtentPlaceholder))
+def test_reversed_parallel_detector_resolves_mirrored_placeholders(placeholder):
+    angles = Angles.uniform(17, half_circle=True)
+    image_domain = ImageDomain(size=24, extent=2.0, center=(0.3, 0.1))
+    reversed_op = Radon(
+        image_domain,
+        angles,
+        Detectors(number=29, extent=placeholder, center=0.4, reversed=True),
+    )
+    mirrored = Radon(
+        image_domain, angles, Detectors(number=29, extent=placeholder, center=-0.4)
+    )
+    assert reversed_op.detectors.extent == pytest.approx(mirrored.detectors.extent)
+
+    reversed_op = Radon(
+        ImageDomain(size=24, extent=placeholder, center=(0.3, 0.1)),
+        angles,
+        Detectors(number=29, extent=3.0, center=0.4, reversed=True),
+    )
+    mirrored = Radon(
+        ImageDomain(size=24, extent=placeholder, center=(0.3, 0.1)),
+        angles,
+        Detectors(number=29, extent=3.0, center=-0.4),
+    )
+    assert reversed_op.image_domain.extent == pytest.approx(mirrored.image_domain.extent)

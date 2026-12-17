@@ -282,7 +282,6 @@ class Angles:
         return Angles(angles=angles, weights=angle_weights, half_circle=half_circle)
 
 
-# TODO: write tests for reversed in particular
 @dataclass(frozen=True)
 class Detectors:
     """Detector discretization and physical placement.
@@ -304,8 +303,10 @@ class Detectors:
     ``center``:
         Physical shift of the detector center along the detector axis.
     ``reversed``:
-        Whether the detector orientation is reversed. If omitted, the sign of
-        ``number`` is used to infer the orientation.
+        Whether the detector orientation is reversed, i.e., whether detector
+        pixel indices increase along the negative detector axis. ``center`` is
+        measured along the reversed axis. If omitted, the sign of ``number``
+        is used to infer the orientation.
 
     **Notes**
 

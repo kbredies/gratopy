@@ -13,18 +13,24 @@ pulling OpenCL-specific concerns into :class:`gratopy.operator.base.Operator`.
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from threading import RLock, local
-from typing import Any, Callable, Literal
-from weakref import WeakValueDictionary
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 import pyopencl as cl
 import pyopencl.array as clarray
 
+from gratopy.operator._program_cache import (
+    _PROGRAM_CACHE,
+    _ProgramBundle,
+    _ProgramLeaseKey,
+    acquire_leased,
+)
+from gratopy._device import require_device_dtype
 from gratopy.operator.base import Operator
 
 
@@ -143,7 +149,23 @@ class OpenCLKernelSpec:
         return tuple(Path(path).read_text() for path in self.paths)
 
     def source_snapshot(self) -> tuple[tuple[str, ...], str]:
-        """Read the configured sources and return them with their signature."""
+        """Return the configured sources together with their signature.
+
+        Sources are only re-read and re-hashed when a file's modification
+        time or size has changed, so edited kernel files are still picked up
+        on the next application.
+        """
+        stamps = tuple(_file_stamp(path) for path in self.paths)
+        cached = _SOURCE_SNAPSHOTS.get(self)
+        if cached is not None and cached[0] == stamps:
+            return cached[1], cached[2]
+        sources, signature = self._read_snapshot()
+        # Only cache if no file changed while it was read.
+        if stamps == tuple(_file_stamp(path) for path in self.paths):
+            _SOURCE_SNAPSHOTS[self] = (stamps, sources, signature)
+        return sources, signature
+
+    def _read_snapshot(self) -> tuple[tuple[str, ...], str]:
         sources = self.read_sources()
         digest = hashlib.sha256()
         for option in self.build_options:
@@ -162,86 +184,16 @@ class OpenCLKernelSpec:
         return self.source_snapshot()[1]
 
 
-_ProgramCacheKey = tuple[cl.Context, str, bool]
-_ProgramLeaseKey = tuple[cl.Context, bool]
+def _file_stamp(path: str) -> tuple[int, int]:
+    stat = os.stat(path)
+    return stat.st_mtime_ns, stat.st_size
 
 
-class _ProgramBundle:
-    """Compiled program shared by operators through strong runtime leases."""
-
-    def __init__(
-        self,
-        *,
-        cache_key: _ProgramCacheKey,
-        generation: int,
-        program: cl.Program,
-    ) -> None:
-        self.cache_key = cache_key
-        self.generation = generation
-        self.program = program
-        self._thread_state = local()
-
-    def kernel(self, name: str) -> cl.Kernel:
-        """Return a kernel instance local to the calling thread."""
-        kernels = getattr(self._thread_state, "kernels", None)
-        if kernels is None:
-            kernels = {}
-            self._thread_state.kernels = kernels
-
-        kernel = kernels.get(name)
-        if kernel is None:
-            kernel = cl.Kernel(self.program, name)
-            kernels[name] = kernel
-        return kernel
-
-
-class _ProgramCache:
-    """Weak registry interning compiled OpenCL program bundles."""
-
-    def __init__(self) -> None:
-        self._bundles: WeakValueDictionary[_ProgramCacheKey, _ProgramBundle] = (
-            WeakValueDictionary()
-        )
-        self._generation = 0
-        self._lock = RLock()
-
-    @property
-    def generation(self) -> int:
-        """Return the current invalidation generation."""
-        with self._lock:
-            return self._generation
-
-    def acquire(
-        self,
-        cache_key: _ProgramCacheKey,
-        build: Callable[[], cl.Program],
-    ) -> _ProgramBundle:
-        """Return a shared bundle, compiling it once on a cache miss."""
-        with self._lock:
-            bundle = self._bundles.get(cache_key)
-            if bundle is not None:
-                return bundle
-
-            bundle = _ProgramBundle(
-                cache_key=cache_key,
-                generation=self._generation,
-                program=build(),
-            )
-            self._bundles[cache_key] = bundle
-            return bundle
-
-    def invalidate(self) -> None:
-        """Invalidate all entries while allowing active leases to finish."""
-        with self._lock:
-            self._generation += 1
-            self._bundles.clear()
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._bundles)
-
-
-_PROGRAM_CACHE = _ProgramCache()
+# Per kernel spec: file stamps, sources and signature of the last read.
+# Assigning a dict item is atomic, so concurrent readers at worst read twice.
+_SOURCE_SNAPSHOTS: dict[
+    OpenCLKernelSpec, tuple[tuple[tuple[int, int], ...], tuple[str, ...], str]
+] = {}
 
 
 class _OpenCLOperator(Operator):
@@ -384,13 +336,6 @@ class _OpenCLOperator(Operator):
         sources, signature = self.kernel_spec.source_snapshot()
         cache_key = (context, signature, two_orders)
         lease_key = (context, two_orders)
-        bundle = self._program_bundles.get(lease_key)
-        if (
-            bundle is not None
-            and bundle.cache_key == cache_key
-            and bundle.generation == _PROGRAM_CACHE.generation
-        ):
-            return bundle
 
         def build() -> cl.Program:
             code = self._build_code(
@@ -402,9 +347,7 @@ class _OpenCLOperator(Operator):
             program.build(options=list(self.kernel_spec.build_options))
             return program
 
-        bundle = _PROGRAM_CACHE.acquire(cache_key, build)
-        self._program_bundles[lease_key] = bundle
-        return bundle
+        return acquire_leased(self._program_bundles, lease_key, cache_key, build)
 
     def _kernel_name(
         self,
@@ -500,13 +443,6 @@ class _OpenCLOperator(Operator):
             )
         return output
 
-    def _vector_norm(self, vector: Any) -> float:
-        """Compute the Euclidean norm of an OpenCL device array."""
-        if not isinstance(vector, clarray.Array):
-            return super()._vector_norm(vector)
-        squared_norm = clarray.vdot(vector, vector).get()
-        return float(np.sqrt(np.real(squared_norm)))
-
     def _kernel_arguments(
         self,
         output: clarray.Array,
@@ -553,6 +489,7 @@ class _OpenCLOperator(Operator):
         """Execute one direction through the shared OpenCL pipeline."""
         queue = self._infer_queue(argument=argument, output=output, queue=queue)
         argument = self._coerce_argument(argument, queue)
+        require_device_dtype(queue, argument.dtype)
         self._validate_argument(argument, adjoint=adjoint)
 
         if output is None:
@@ -587,7 +524,6 @@ class _OpenCLOperator(Operator):
         output: Any | None = None,
         queue: cl.CommandQueue | None = None,
         return_event: bool = False,
-        **kwargs: Any,
     ) -> clarray.Array | tuple[clarray.Array, list[cl.Event]]:
         """Apply the forward OpenCL kernel."""
         return self._apply_opencl(
@@ -604,7 +540,6 @@ class _OpenCLOperator(Operator):
         output: Any | None = None,
         queue: cl.CommandQueue | None = None,
         return_event: bool = False,
-        **kwargs: Any,
     ) -> clarray.Array | tuple[clarray.Array, list[cl.Event]]:
         """Apply the adjoint OpenCL kernel."""
         return self._apply_opencl(
